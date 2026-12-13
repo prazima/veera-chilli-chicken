@@ -1,4 +1,3 @@
-
 import React, { useEffect, useMemo, useState } from 'react';
 import { jsPDF } from 'jspdf';
 import { QRCodeSVG } from 'qrcode.react';
@@ -11,6 +10,8 @@ import { MENU, money } from './data';
 import { hasSupabase, supabase } from './supabase';
 
 const DEMO_KEY = 'veeras-demo-orders';
+const CUSTOMER_ORDERS_KEY = 'veeras-customer-orders-v1';
+const LEGACY_ACTIVE_ORDER_KEY = 'veeras-active-order';
 const STATUSES = ['Received', 'Preparing', 'Ready', 'Completed', 'Cancelled'];
 
 const readDemoOrders = () => {
@@ -35,7 +36,7 @@ const getWhatsAppNumber = (phone) => {
   return '';
 };
 
-function Header({ onCart, count, admin = false }) {
+function Header({ onCart, count, onOrders, orderCount = 0, admin = false }) {
   return (
     <header className="topbar">
       <a className="brand" href={admin ? '/' : '#top'}>
@@ -50,9 +51,14 @@ function Header({ onCart, count, admin = false }) {
         {admin ? (
           <a className="admin-link" href="/">Customer Menu</a>
         ) : (
-          <button className="cart-button" onClick={onCart}>
-            <ShoppingCart size={18}/> Cart <span>{count}</span>
-          </button>
+          <>
+            <button className="secondary" onClick={onOrders} type="button">
+              <ClipboardList size={17}/> My Orders <span>{orderCount}</span>
+            </button>
+            <button className="cart-button" onClick={onCart} type="button">
+              <ShoppingCart size={18}/> Cart <span>{count}</span>
+            </button>
+          </>
         )}
       </div>
     </header>
@@ -357,78 +363,105 @@ function Checkout({ cart, total, onBack, onPlaced }) {
   );
 }
 
-function Confirmation({ order, onNew }) {
-  const [status, setStatus] = useState(order.status || 'Received');
+const readCustomerOrders = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(CUSTOMER_ORDERS_KEY) || '[]');
+    if (Array.isArray(saved) && saved.length) return saved;
 
-  useEffect(() => {
-    if (!hasSupabase || !order.id || !order.access_token) return;
+    // Migrate the previous single-order session storage entry.
+    const legacy = sessionStorage.getItem(LEGACY_ACTIVE_ORDER_KEY);
+    if (legacy) {
+      const oldOrder = JSON.parse(legacy);
+      const migrated = oldOrder ? [oldOrder] : [];
+      localStorage.setItem(CUSTOMER_ORDERS_KEY, JSON.stringify(migrated));
+      return migrated;
+    }
+    return [];
+  } catch (error) {
+    console.error('Could not restore saved customer orders:', error);
+    return [];
+  }
+};
 
-    let active = true;
+function CustomerOrdersDrawer({ open, onClose, orders, onRefresh, refreshing }) {
+  if (!open) return null;
 
-    const refresh = async () => {
-      const { data } = await supabase.rpc('get_order_status', {
-        p_order_id: order.id,
-        p_access_token: order.access_token
-      });
-
-      const result = Array.isArray(data) ? data[0] : data;
-
-      if (active && result?.status) {
-        setStatus(result.status);
-      }
-    };
-
-    refresh();
-
-    const timer = setInterval(refresh, 12000);
-
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [order]);
+  const activeCount = orders.filter(order =>
+    !['Completed', 'Cancelled'].includes(order.status)
+  ).length;
 
   return (
-    <main className="confirmation">
-      <div className="success-icon">
-        <Check size={34}/>
-      </div>
-
-      <span className="eyebrow">ORDER PLACED</span>
-      <h1>Thank you!</h1>
-      <p>Your order has been sent to Veera's Chilli Chicken.</p>
-
-      <div className="order-ticket">
-        <small>YOUR ORDER NUMBER</small>
-        <strong>{order.order_number}</strong>
-
-        <div className="ticket-line"/>
-
-        <div className="ticket-row">
-          <span>Order total</span>
-          <b>{money(order.total_amount)}</b>
+    <div className="overlay" onMouseDown={onClose}>
+      <aside className="drawer" onMouseDown={e => e.stopPropagation()}>
+        <div className="drawer-head">
+          <div>
+            <span className="eyebrow">ORDER TRACKING</span>
+            <h2>My Orders ({orders.length})</h2>
+            <small>{activeCount} active order{activeCount === 1 ? '' : 's'}</small>
+          </div>
+          <button className="icon-button" onClick={onClose} aria-label="Close orders">
+            <X/>
+          </button>
         </div>
 
-        <div className="ticket-row">
-          <span>Payment</span>
-          <b>{order.payment_method === 'upi' ? 'UPI at counter' : 'Cash at counter'}</b>
-        </div>
+        {orders.length === 0 ? (
+          <div className="empty">
+            <ClipboardList size={38}/>
+            <h3>No orders yet</h3>
+            <p>Your placed orders will appear here.</p>
+          </div>
+        ) : (
+          <div className="orders-list">
+            {orders.map((order, index) => (
+              <article className="order-card" key={order.id || order.order_number || index}>
+                <div className="order-card-top">
+                  <div>
+                    <span className="order-no">#{order.order_number || order.id}</span>
+                    <b>{order.customer_name || 'Customer'}</b>
+                    <small>
+                      {order.created_at
+                        ? new Date(order.created_at).toLocaleString('en-IN')
+                        : 'Recently placed'}
+                    </small>
+                  </div>
+                  <strong>{money(order.total_amount || 0)}</strong>
+                </div>
 
-        <div className="ticket-row">
-          <span>Status</span>
-          <b className="status-pill">{status}</b>
-        </div>
-      </div>
+                {order.items?.length > 0 && (
+                  <div className="order-items">
+                    {order.items.map((item, itemIndex) => (
+                      <span key={`${order.id || index}-${itemIndex}`}>
+                        {item.product_name || item.name} × {item.quantity}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
-      <div className="pickup-note">
-        <Clock3 size={18}/>
-        <span>Please show your order number at the counter when collecting.</span>
-      </div>
+                <div className="order-card-bottom">
+                  <span className="payment-tag">
+                    {order.payment_method === 'upi' ? 'UPI' : 'Cash'} at counter
+                  </span>
+                  <span className="status-pill">{order.status || 'Received'}</span>
+                </div>
 
-      <button className="primary full" onClick={onNew}>
-        Place another order
-      </button>
-    </main>
+                {!['Completed', 'Cancelled'].includes(order.status) && (
+                  <p className="tiny-note">
+                    <Clock3 size={14}/> Status updates automatically.
+                  </p>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+
+        <button className="secondary full" onClick={onRefresh} disabled={refreshing} type="button">
+          <RefreshCw size={16}/> {refreshing ? 'Refreshing…' : 'Refresh order status'}
+        </button>
+        <button className="primary full" onClick={onClose} type="button">
+          Continue shopping
+        </button>
+      </aside>
+    </div>
   );
 }
 
@@ -436,166 +469,204 @@ function CustomerApp() {
   const [cart, setCart] = useState({});
   const [cartOpen, setCartOpen] = useState(false);
   const [checkout, setCheckout] = useState(false);
-  const [order, setOrder] = useState(null);
+  const [orders, setOrders] = useState(() => readCustomerOrders());
+  const [ordersOpen, setOrdersOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState('');
   const [category, setCategory] = useState('All');
   const [search, setSearch] = useState('');
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOMER_ORDERS_KEY, JSON.stringify(orders));
+    } catch (error) {
+      console.error('Could not save customer order history:', error);
+    }
+  }, [orders]);
+
+  const refreshOrderStatuses = async () => {
+    if (!hasSupabase || refreshing) return;
+    const pending = orders.filter(order =>
+      order.id && order.access_token &&
+      !['Completed', 'Cancelled'].includes(order.status)
+    );
+    if (!pending.length) return;
+
+    setRefreshing(true);
+    try {
+      const results = await Promise.all(pending.map(async order => {
+        try {
+          const { data, error } = await supabase.rpc('get_order_status', {
+            p_order_id: order.id,
+            p_access_token: order.access_token
+          });
+          if (error) throw error;
+          const result = Array.isArray(data) ? data[0] : data;
+          return result?.status ? { id: order.id, status: result.status } : null;
+        } catch (error) {
+          console.error('Could not refresh order status:', error);
+          return null;
+        }
+      }));
+
+      const updates = results.filter(Boolean);
+      if (updates.length) {
+        setOrders(current => current.map(order => {
+          const update = updates.find(item => item.id === order.id);
+          return update ? { ...order, status: update.status } : order;
+        }));
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    const hasPending = orders.some(order =>
+      order.id && order.access_token &&
+      !['Completed', 'Cancelled'].includes(order.status)
+    );
+    if (!hasSupabase || !hasPending) return;
+    const timer = setInterval(() => refreshOrderStatuses(), 10000);
+    return () => clearInterval(timer);
+  }, [orders]);
+
   const total = useMemo(
-    () => MENU.reduce((s, x) => s + x.price * (cart[x.id] || 0), 0),
+    () => MENU.reduce((sum, item) => sum + item.price * (cart[item.id] || 0), 0),
     [cart]
   );
-
-  const count = Object.values(cart).reduce((a, b) => a + b, 0);
-
-  const setQty = (id, qty) =>
-    setCart(c => ({ ...c, [id]: Math.max(0, qty) }));
-
-  const filtered = MENU.filter(x =>
-    (category === 'All' || x.category === category) &&
-    `${x.name} ${x.detail}`.toLowerCase().includes(search.toLowerCase())
+  const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
+  const setQty = (id, qty) => setCart(current => ({ ...current, [id]: Math.max(0, qty) }));
+  const filtered = MENU.filter(item =>
+    (category === 'All' || item.category === category) &&
+    `${item.name} ${item.detail}`.toLowerCase().includes(search.toLowerCase())
   );
 
-  if (order) {
-    return (
-      <>
-        <Header/>
-        <Confirmation
-          order={order}
-          onNew={() => {
-            setOrder(null);
-            setCart({});
-            setCheckout(false);
-          }}
-        />
-      </>
-    );
-  }
+  const handleOrderPlaced = order => {
+    const savedOrder = {
+      ...order,
+      status: order.status || 'Received',
+      created_at: order.created_at || new Date().toISOString(),
+      items: MENU.filter(item => cart[item.id] > 0).map(item => ({
+        ...item,
+        quantity: cart[item.id]
+      }))
+    };
 
-  if (checkout) {
-    return (
-      <>
-        <Header/>
+    setOrders(current => [
+      savedOrder,
+      ...current.filter(existing => existing.id !== savedOrder.id)
+    ]);
+    setCart({});
+    setCartOpen(false);
+    setCheckout(false);
+    setNotice(`Order #${savedOrder.order_number || savedOrder.id} placed successfully.`);
+    setOrdersOpen(true);
+  };
+
+  return (
+    <>
+      <Header
+        count={count}
+        onCart={() => setCartOpen(true)}
+        onOrders={() => setOrdersOpen(true)}
+        orderCount={orders.length}
+      />
+
+      {notice && (
+        <div className="demo-alert" role="status" style={{ margin: '12px auto', maxWidth: 1100 }}>
+          <b><CircleCheck size={16} style={{ display: 'inline', verticalAlign: 'middle' }}/> {notice}</b>
+          <button type="button" onClick={() => setNotice('')} aria-label="Dismiss" style={{ float: 'right', border: 0, background: 'transparent', cursor: 'pointer' }}>
+            <X size={16}/>
+          </button>
+        </div>
+      )}
+
+      {checkout ? (
         <Checkout
           cart={cart}
           total={total}
           onBack={() => setCheckout(false)}
-          onPlaced={o => {
-            setOrder(o);
-            setCartOpen(false);
-          }}
+          onPlaced={handleOrderPlaced}
         />
-      </>
-    );
-  }
+      ) : (
+        <>
+          <main id="top">
+            <section className="hero">
+              <div className="hero-copy">
+                <span className="hero-tag"><Flame size={14}/> FRESH · HOT · SPICY</span>
+                <h1>Craving something<br/><em>spicy?</em></h1>
+                <p>Freshly prepared chilli chicken, made hot and served with love.</p>
+                <a href="#menu" className="hero-cta">Explore menu <span>↓</span></a>
+                <div className="hero-foot">
+                  <span><ChefHat size={16}/> Made fresh to order</span>
+                  <span><Utensils size={16}/> Quick pickup</span>
+                </div>
+              </div>
+              <div className="hero-image">
+                <img src="/menu-poster.png" alt="Veera's Chilli Chicken menu poster"/>
+                <div className="hero-sticker">HOT<br/> & FRESH</div>
+              </div>
+            </section>
 
-  return (
-    <>
-      <Header count={count} onCart={() => setCartOpen(true)}/>
+            <section className="menu-section" id="menu">
+              <div className="section-heading">
+                <div>
+                  <span className="eyebrow">MADE FOR YOUR CRAVINGS</span>
+                  <h2>Our Menu<span>.</span></h2>
+                </div>
+                <div className="search-box">
+                  <Search size={17}/>
+                  <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search menu"/>
+                </div>
+              </div>
 
-      <main id="top">
-        <section className="hero">
-          <div className="hero-copy">
-            <span className="hero-tag">
-              <Flame size={14}/> FRESH · HOT · SPICY
-            </span>
+              <div className="filters">
+                {['All', 'Chicken', 'Special'].map(itemCategory => (
+                  <button key={itemCategory} className={category === itemCategory ? 'active' : ''} onClick={() => setCategory(itemCategory)}>
+                    {itemCategory}
+                  </button>
+                ))}
+              </div>
 
-            <h1>
-              Craving something<br/>
-              <em>spicy?</em>
-            </h1>
+              <div className="product-grid">
+                {filtered.map(item => (
+                  <ProductCard
+                    key={item.id}
+                    item={item}
+                    qty={cart[item.id] || 0}
+                    add={() => setQty(item.id, (cart[item.id] || 0) + 1)}
+                    remove={() => setQty(item.id, (cart[item.id] || 0) - 1)}
+                  />
+                ))}
+              </div>
+              {filtered.length === 0 && <div className="empty compact">No matching items found.</div>}
+            </section>
 
-            <p>
-              Freshly prepared chilli chicken, made hot and served with love.
-            </p>
+            <section className="pickup-banner">
+              <div className="pickup-symbol"><Bike size={25}/></div>
+              <div>
+                <b>Order now. Pick up fresh.</b>
+                <p>Place your order online and collect it at the shop counter.</p>
+              </div>
+              <span className="pickup-free">NO DELIVERY CHARGE</span>
+            </section>
+          </main>
 
-            <a href="#menu" className="hero-cta">
-              Explore menu <span>↓</span>
-            </a>
-
-            <div className="hero-foot">
-              <span><ChefHat size={16}/> Made fresh to order</span>
-              <span><Utensils size={16}/> Quick pickup</span>
+          <footer>
+            <div className="brand">
+              <span className="brand-mark"><Flame size={21}/></span>
+              <span><b>VEERA'S</b><small>CHILLI CHICKEN</small></span>
             </div>
-          </div>
+            <p>Freshly made. Full of flavour.</p>
+            <small>© {new Date().getFullYear()} Veera's Chilli Chicken</small>
+          </footer>
+        </>
+      )}
 
-          <div className="hero-image">
-            <img src="/menu-poster.png" alt="Veera's Chilli Chicken menu poster"/>
-            <div className="hero-sticker">HOT<br/> & FRESH</div>
-          </div>
-        </section>
-
-        <section className="menu-section" id="menu">
-          <div className="section-heading">
-            <div>
-              <span className="eyebrow">MADE FOR YOUR CRAVINGS</span>
-              <h2>Our Menu<span>.</span></h2>
-            </div>
-
-            <div className="search-box">
-              <Search size={17}/>
-              <input
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                placeholder="Search menu"
-              />
-            </div>
-          </div>
-
-          <div className="filters">
-            {['All', 'Chicken', 'Special'].map(c => (
-              <button
-                key={c}
-                className={category === c ? 'active' : ''}
-                onClick={() => setCategory(c)}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
-
-          <div className="product-grid">
-            {filtered.map(item => (
-              <ProductCard
-                key={item.id}
-                item={item}
-                qty={cart[item.id] || 0}
-                add={() => setQty(item.id, (cart[item.id] || 0) + 1)}
-                remove={() => setQty(item.id, (cart[item.id] || 0) - 1)}
-              />
-            ))}
-          </div>
-
-          {filtered.length === 0 && (
-            <div className="empty compact">No matching items found.</div>
-          )}
-        </section>
-
-        <section className="pickup-banner">
-          <div className="pickup-symbol"><Bike size={25}/></div>
-          <div>
-            <b>Order now. Pick up fresh.</b>
-            <p>Place your order online and collect it at the shop counter.</p>
-          </div>
-          <span className="pickup-free">NO DELIVERY CHARGE</span>
-        </section>
-      </main>
-
-      <footer>
-        <div className="brand">
-          <span className="brand-mark"><Flame size={21}/></span>
-          <span>
-            <b>VEERA'S</b>
-            <small>CHILLI CHICKEN</small>
-          </span>
-        </div>
-        <p>Freshly made. Full of flavour.</p>
-        <small>© {new Date().getFullYear()} Veera's Chilli Chicken</small>
-      </footer>
-
-      {count > 0 && (
+      {count > 0 && !checkout && (
         <button className="mobile-cart" onClick={() => setCartOpen(true)}>
-          <ShoppingBag size={18}/> View cart · {count} items
-          <b>{money(total)}</b>
+          <ShoppingBag size={18}/> View cart · {count} items <b>{money(total)}</b>
         </button>
       )}
 
@@ -605,10 +676,15 @@ function CustomerApp() {
         cart={cart}
         setQty={setQty}
         total={total}
-        onCheckout={() => {
-          setCartOpen(false);
-          setCheckout(true);
-        }}
+        onCheckout={() => { setCartOpen(false); setCheckout(true); }}
+      />
+
+      <CustomerOrdersDrawer
+        open={ordersOpen}
+        onClose={() => setOrdersOpen(false)}
+        orders={orders}
+        onRefresh={refreshOrderStatuses}
+        refreshing={refreshing}
       />
     </>
   );
